@@ -69,10 +69,41 @@ const INITIAL_GAMES = [
 ];
 
 const STATUS_COLORS = {
-  Unassigned: { bg: "#1e293b", text: "#64748b", border: "#334155" },
-  Pending:    { bg: "#1c1917", text: "#f59e0b", border: "#92400e" },
-  Accepted:   { bg: "#052e16", text: "#4ade80", border: "#166534" },
+  Unassigned:  { bg: "#1e293b", text: "#64748b", border: "#334155" },
+  Pending:     { bg: "#1c1917", text: "#f59e0b", border: "#92400e" },
+  Accepted:    { bg: "#052e16", text: "#4ade80", border: "#166534" },
+  Canceled:    { bg: "#1a0a0a", text: "#94a3b8", border: "#7f1d1d" },
+  "Rained Out":{ bg: "#0a1929", text: "#94a3b8", border: "#1e40af" },
 };
+
+const GAME_STATES = ["Active", "Canceled", "Rained Out"];
+
+function mergeGame(game, override) {
+  if (!override) return { ...game, gameStatus: "Active", note: "", isOverridden: false };
+  const overridden =
+    override.status ||
+    override.date !== game.date ||
+    override.time !== game.time ||
+    override.field !== game.field ||
+    override.location !== game.location ||
+    override.home !== game.home ||
+    override.away !== game.away ||
+    (override.note && override.note.length);
+  return {
+    ...game,
+    date:     override.date     || game.date,
+    time:     override.time     || game.time,
+    field:    override.field    || game.field,
+    location: override.location || game.location,
+    home:     override.home     || game.home,
+    away:     override.away     || game.away,
+    gameStatus: override.status || "Active",
+    note: override.note || "",
+    isOverridden: !!overridden,
+    origDate: game.date,
+    origTime: game.time,
+  };
+}
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 function formatDate(d) {
@@ -85,31 +116,72 @@ function formatDate(d) {
 export default function App() {
   const [user, setUser] = useState(null); // { role: "admin"|"umpire", name?: string }
   const [assignments, setAssignments] = useState({}); // { gameId: { umpire, status } }
+  const [overrides, setOverrides] = useState({});     // { gameId: overrideRow }
   const [loading, setLoading] = useState(true);
-  const [view, setView] = useState("schedule"); // "schedule" | "mine"
+  const [view, setView] = useState("schedule");       // "schedule" | "mine"
+  const [editingGameId, setEditingGameId] = useState(null);
 
-  // ── Load assignments from Supabase ─────────────────────────────────────
+  // ── Load assignments + overrides + subscribe ───────────────────────────
   useEffect(() => {
-    loadAssignments();
-    // Subscribe to real-time changes
-    const channel = supabase
+    loadAll();
+    const ch1 = supabase
       .channel("assignments")
-      .on("postgres_changes", { event: "*", schema: "public", table: "assignments" }, () => {
-        loadAssignments();
-      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "assignments" }, loadAssignments)
       .subscribe();
-    return () => supabase.removeChannel(channel);
+    const ch2 = supabase
+      .channel("game_overrides")
+      .on("postgres_changes", { event: "*", schema: "public", table: "game_overrides" }, loadOverrides)
+      .subscribe();
+    return () => { supabase.removeChannel(ch1); supabase.removeChannel(ch2); };
   }, []);
 
-  async function loadAssignments() {
+  async function loadAll() {
     setLoading(true);
+    await Promise.all([loadAssignments(), loadOverrides()]);
+    setLoading(false);
+  }
+
+  async function loadAssignments() {
     const { data, error } = await supabase.from("assignments").select("*");
     if (!error && data) {
       const map = {};
       data.forEach(row => { map[row.game_id] = { umpire: row.umpire, status: row.status }; });
       setAssignments(map);
     }
-    setLoading(false);
+  }
+
+  async function loadOverrides() {
+    const { data, error } = await supabase.from("game_overrides").select("*");
+    if (!error && data) {
+      const map = {};
+      data.forEach(row => { map[row.game_id] = row; });
+      setOverrides(map);
+    }
+    // If the table doesn't exist yet, fail silently — admin will see no overrides
+  }
+
+  async function saveOverride(gameId, patch) {
+    // patch: { status, date, time, field, location, home, away, note }
+    // status === "Active" stored as null
+    const row = {
+      game_id: gameId,
+      status:   patch.status === "Active" ? null : patch.status,
+      date:     patch.date     || null,
+      time:     patch.time     || null,
+      field:    patch.field    || null,
+      location: patch.location || null,
+      home:     patch.home     || null,
+      away:     patch.away     || null,
+      note:     patch.note     || null,
+      updated_at: new Date().toISOString(),
+    };
+    const { error } = await supabase.from("game_overrides").upsert(row, { onConflict: "game_id" });
+    if (!error) setOverrides(prev => ({ ...prev, [gameId]: row }));
+  }
+
+  async function clearOverride(gameId) {
+    const { error } = await supabase.from("game_overrides").delete().eq("game_id", gameId);
+    if (!error) setOverrides(prev => { const next = { ...prev }; delete next[gameId]; return next; });
   }
 
   async function assignUmpire(gameId, umpireName) {
@@ -139,6 +211,10 @@ export default function App() {
 
   if (!user) return <LoginScreen onLogin={setUser} />;
 
+  const editingGame = editingGameId != null
+    ? INITIAL_GAMES.find(g => g.id === editingGameId)
+    : null;
+
   return (
     <div style={styles.shell}>
       <Header user={user} onLogout={() => setUser(null)} view={view} setView={setView} />
@@ -146,16 +222,32 @@ export default function App() {
         {loading ? (
           <div style={styles.loader}>Loading schedule…</div>
         ) : view === "mine" && user.role === "umpire" ? (
-          <MyGames user={user} assignments={assignments} onAccept={acceptGame} />
+          <MyGames
+            user={user}
+            assignments={assignments}
+            overrides={overrides}
+            onAccept={acceptGame}
+          />
         ) : (
           <Schedule
             user={user}
             assignments={assignments}
+            overrides={overrides}
             onAssign={assignUmpire}
             onAccept={acceptGame}
+            onEdit={(id) => setEditingGameId(id)}
           />
         )}
       </main>
+      {editingGame && (
+        <EditGameModal
+          game={editingGame}
+          override={overrides[editingGame.id]}
+          onSave={async (patch) => { await saveOverride(editingGame.id, patch); setEditingGameId(null); }}
+          onReset={async () => { await clearOverride(editingGame.id); setEditingGameId(null); }}
+          onClose={() => setEditingGameId(null)}
+        />
+      )}
     </div>
   );
 }
@@ -262,23 +354,26 @@ function Header({ user, onLogout, view, setView }) {
 }
 
 // ── Schedule ─────────────────────────────────────────────────────────────────
-function Schedule({ user, assignments, onAssign, onAccept }) {
-  // Group by date
+function Schedule({ user, assignments, overrides, onAssign, onAccept, onEdit }) {
+  // Merge overrides into games, then group by *effective* date
+  const merged = INITIAL_GAMES.map(g => mergeGame(g, overrides[g.id]));
   const byDate = {};
-  INITIAL_GAMES.forEach(g => {
+  merged.forEach(g => {
     if (!byDate[g.date]) byDate[g.date] = [];
     byDate[g.date].push(g);
   });
+  const sortedDates = Object.keys(byDate).sort();
+  sortedDates.forEach(d => byDate[d].sort((a, b) => a.time.localeCompare(b.time)));
 
   return (
     <div style={styles.scheduleWrap}>
       <h2 style={styles.sectionTitle}>
         {user.role === "admin" ? "Manage Schedule" : "Full Schedule"}
       </h2>
-      {Object.entries(byDate).map(([date, games]) => (
+      {sortedDates.map(date => (
         <div key={date} style={styles.dateGroup}>
           <div style={styles.dateHeader}>{formatDate(date)}</div>
-          {games.map(game => (
+          {byDate[date].map(game => (
             <GameRow
               key={game.id}
               game={game}
@@ -286,6 +381,7 @@ function Schedule({ user, assignments, onAssign, onAccept }) {
               user={user}
               onAssign={onAssign}
               onAccept={onAccept}
+              onEdit={onEdit}
             />
           ))}
         </div>
@@ -295,32 +391,54 @@ function Schedule({ user, assignments, onAssign, onAccept }) {
 }
 
 // ── GameRow ──────────────────────────────────────────────────────────────────
-function GameRow({ game, assignment, user, onAssign, onAccept }) {
-  const status = assignment?.status || "Unassigned";
+function GameRow({ game, assignment, user, onAssign, onAccept, onEdit }) {
+  const isInactive = game.gameStatus === "Canceled" || game.gameStatus === "Rained Out";
+  const assignStatus = assignment?.status || "Unassigned";
+  const displayStatus = isInactive ? game.gameStatus : assignStatus;
   const umpire = assignment?.umpire || null;
-  const colors = STATUS_COLORS[status];
+  const colors = STATUS_COLORS[displayStatus];
   const isMyGame = user.role === "umpire" && umpire === user.name;
+  const dateMoved = game.date !== game.origDate || game.time !== game.origTime;
+
+  const rowStyle = {
+    ...styles.gameRow,
+    borderColor: colors.border,
+    background: colors.bg,
+    opacity: isInactive ? 0.6 : 1,
+  };
+  const teamStyle = {
+    ...styles.gameTeams,
+    textDecoration: isInactive ? "line-through" : "none",
+  };
 
   return (
-    <div style={{ ...styles.gameRow, borderColor: colors.border, background: colors.bg }}>
+    <div style={rowStyle}>
       <div style={styles.gameInfo}>
         <span style={styles.gameTime}>{game.time}</span>
         <span style={styles.gameField}>{game.field}</span>
-        <span style={styles.gameTeams}>{game.home} <span style={styles.vsText}>vs</span> {game.away}</span>
+        <span style={teamStyle}>{game.home} <span style={styles.vsText}>vs</span> {game.away}</span>
+        {dateMoved && !isInactive && (
+          <span style={styles.movedTag}>
+            ↻ Moved from {formatDate(game.origDate)} {game.origTime}
+          </span>
+        )}
+        {game.note && (
+          <span style={styles.noteTag}>📝 {game.note}</span>
+        )}
       </div>
 
       <div style={styles.gameRight}>
-        {umpire && (
+        {umpire && !isInactive && (
           <span style={{ ...styles.umpireBadge, color: colors.text }}>
             🧢 {umpire}
           </span>
         )}
         <span style={{ ...styles.statusBadge, color: colors.text, borderColor: colors.border }}>
-          {status}
+          {displayStatus}
         </span>
 
-        {/* Admin: dropdown to assign */}
-        {user.role === "admin" && (
+        {/* Admin: dropdown to assign (hidden on canceled/rained-out games) */}
+        {user.role === "admin" && !isInactive && (
           <select
             style={styles.assignSelect}
             value={umpire || ""}
@@ -331,8 +449,15 @@ function GameRow({ game, assignment, user, onAssign, onAccept }) {
           </select>
         )}
 
+        {/* Admin: edit game button */}
+        {user.role === "admin" && onEdit && (
+          <button style={styles.btnEdit} onClick={() => onEdit(game.id)} title="Edit game">
+            ✏️ Edit
+          </button>
+        )}
+
         {/* Umpire: accept button */}
-        {isMyGame && status === "Pending" && (
+        {isMyGame && !isInactive && assignStatus === "Pending" && (
           <button style={styles.btnAccept} onClick={() => onAccept(game.id)}>
             ✓ Accept
           </button>
@@ -343,8 +468,11 @@ function GameRow({ game, assignment, user, onAssign, onAccept }) {
 }
 
 // ── My Games ─────────────────────────────────────────────────────────────────
-function MyGames({ user, assignments, onAccept }) {
-  const myGames = INITIAL_GAMES.filter(g => assignments[g.id]?.umpire === user.name);
+function MyGames({ user, assignments, overrides, onAccept }) {
+  const myGames = INITIAL_GAMES
+    .filter(g => assignments[g.id]?.umpire === user.name)
+    .map(g => mergeGame(g, overrides[g.id]))
+    .sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
 
   if (myGames.length === 0) {
     return (
@@ -369,6 +497,91 @@ function MyGames({ user, assignments, onAccept }) {
           onAccept={onAccept}
         />
       ))}
+    </div>
+  );
+}
+
+// ── Edit Game Modal ──────────────────────────────────────────────────────────
+function EditGameModal({ game, override, onSave, onReset, onClose }) {
+  const init = {
+    status:   override?.status || "Active",
+    date:     override?.date     || game.date,
+    time:     override?.time     || game.time,
+    field:    override?.field    || game.field,
+    location: override?.location || game.location,
+    home:     override?.home     || game.home,
+    away:     override?.away     || game.away,
+    note:     override?.note     || "",
+  };
+  const [form, setForm] = useState(init);
+  const set = (k) => (e) => setForm(f => ({ ...f, [k]: e.target.value }));
+
+  const hasOverride = !!override;
+
+  return (
+    <div style={styles.modalOverlay} onClick={onClose}>
+      <div style={styles.modalCard} onClick={e => e.stopPropagation()}>
+        <div style={styles.modalHeader}>
+          <h3 style={styles.modalTitle}>Edit Game #{game.id}</h3>
+          <button style={styles.modalClose} onClick={onClose}>✕</button>
+        </div>
+
+        <div style={styles.modalOriginal}>
+          <div style={styles.modalOriginalLabel}>Original:</div>
+          <div style={styles.modalOriginalText}>
+            {formatDate(game.date)} {game.time} · {game.field} · {game.home} vs {game.away}
+          </div>
+        </div>
+
+        <div style={styles.modalGrid}>
+          <Field label="Status">
+            <select style={styles.input} value={form.status} onChange={set("status")}>
+              {GAME_STATES.map(s => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </Field>
+          <Field label="Date">
+            <input type="date" style={styles.input} value={form.date} onChange={set("date")} />
+          </Field>
+          <Field label="Time">
+            <input type="text" style={styles.input} value={form.time} onChange={set("time")}
+              placeholder="e.g. 6:00 PM" />
+          </Field>
+          <Field label="Field">
+            <input type="text" style={styles.input} value={form.field} onChange={set("field")} />
+          </Field>
+          <Field label="Location" full>
+            <input type="text" style={styles.input} value={form.location} onChange={set("location")} />
+          </Field>
+          <Field label="Home Team">
+            <input type="text" style={styles.input} value={form.home} onChange={set("home")} />
+          </Field>
+          <Field label="Away Team">
+            <input type="text" style={styles.input} value={form.away} onChange={set("away")} />
+          </Field>
+          <Field label="Note (optional)" full>
+            <input type="text" style={styles.input} value={form.note} onChange={set("note")}
+              placeholder='e.g. "Rescheduled from April 18"' />
+          </Field>
+        </div>
+
+        <div style={styles.modalButtons}>
+          {hasOverride && (
+            <button style={styles.btnDanger} onClick={onReset}>Reset to Original</button>
+          )}
+          <div style={{ flex: 1 }} />
+          <button style={styles.btnGhost} onClick={onClose}>Cancel</button>
+          <button style={styles.btnPrimary} onClick={() => onSave(form)}>Save</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, full, children }) {
+  return (
+    <div style={{ gridColumn: full ? "1 / -1" : "auto", display: "flex", flexDirection: "column", gap: 4 }}>
+      <label style={styles.fieldLabel}>{label}</label>
+      {children}
     </div>
   );
 }
@@ -504,4 +717,61 @@ const styles = {
   emptyIcon: { fontSize: 48, marginBottom: 16 },
   emptyText: { fontSize: 18, color: "#94a3b8", margin: "0 0 8px" },
   emptySubText: { fontSize: 14, color: "#475569", margin: 0 },
+
+  // Game extras
+  movedTag: {
+    fontSize: 11, fontWeight: 600, color: "#60a5fa",
+    background: "#1e3a5f", padding: "3px 8px", borderRadius: 6,
+  },
+  noteTag: {
+    fontSize: 11, color: "#fbbf24",
+    background: "#1c1917", padding: "3px 8px", borderRadius: 6,
+    border: "1px solid #422006",
+  },
+  btnEdit: {
+    padding: "6px 12px", borderRadius: 8,
+    border: "1px solid #334155", background: "#1e293b",
+    color: "#94a3b8", fontSize: 12, fontWeight: 600, cursor: "pointer",
+  },
+  btnDanger: {
+    padding: "9px 14px", borderRadius: 8, border: "1px solid #7f1d1d",
+    background: "transparent", color: "#fca5a5", fontSize: 13, cursor: "pointer",
+  },
+
+  // Modal
+  modalOverlay: {
+    position: "fixed", inset: 0,
+    background: "rgba(0,0,0,0.7)",
+    display: "flex", alignItems: "center", justifyContent: "center",
+    zIndex: 1000, padding: 16, overflowY: "auto",
+  },
+  modalCard: {
+    background: "#111827", border: "1px solid #1e293b",
+    borderRadius: 16, padding: 24,
+    width: "100%", maxWidth: 560,
+    boxShadow: "0 25px 60px rgba(0,0,0,0.6)",
+    maxHeight: "90vh", overflowY: "auto",
+  },
+  modalHeader: {
+    display: "flex", alignItems: "center", justifyContent: "space-between",
+    marginBottom: 12,
+  },
+  modalTitle: { margin: 0, fontSize: 18, fontWeight: 700, color: "#f1f5f9" },
+  modalClose: {
+    background: "transparent", border: "none", color: "#64748b",
+    fontSize: 18, cursor: "pointer", padding: 4,
+  },
+  modalOriginal: {
+    background: "#0a0f1e", border: "1px solid #1e293b",
+    borderRadius: 10, padding: "10px 12px", marginBottom: 16,
+  },
+  modalOriginalLabel: { fontSize: 10, color: "#64748b", fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase" },
+  modalOriginalText: { fontSize: 13, color: "#cbd5e1", marginTop: 2 },
+  modalGrid: {
+    display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 20,
+  },
+  fieldLabel: { fontSize: 12, color: "#94a3b8", fontWeight: 600 },
+  modalButtons: {
+    display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap",
+  },
 };
