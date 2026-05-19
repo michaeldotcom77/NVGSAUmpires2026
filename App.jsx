@@ -79,7 +79,14 @@ const STATUS_COLORS = {
 const GAME_STATES = ["Active", "Canceled", "Rained Out"];
 
 function mergeGame(game, override) {
-  if (!override) return { ...game, gameStatus: "Active", note: "", isOverridden: false };
+  if (!override) return {
+    ...game,
+    gameStatus: "Active",
+    note: "",
+    isOverridden: false,
+    origDate: game.date,
+    origTime: game.time,
+  };
   const overridden =
     override.status ||
     override.date !== game.date ||
